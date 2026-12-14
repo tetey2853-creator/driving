@@ -68,9 +68,10 @@ local RUNTIME = {
 	isDeliveringLatch = false,
 	hasEnforcedHighRisk = false,
 	trailerRelativeCF = CFrame.new(0, 0, 23),
+	hasCalibratedOffset = false,
 }
 
--- ================= ระบบ Cache ลดการสร้างขยะในแรม (Zero-Allocation) =================
+-- ================= ระบบ Cache ลดการสร้างขยะในแรม =================
 local CACHE = {
 	vehicle = nil,
 	vehicleRoot = nil,
@@ -110,30 +111,6 @@ local function getRootPart(model)
 		return primary.AssemblyRootPart
 	end
 	return primary
-end
-
-local function refreshVehicleCache(vehicle, trailer)
-	if vehicle ~= CACHE.vehicle or not (CACHE.vehicleRoot and CACHE.vehicleRoot.Parent) then
-		CACHE.vehicle = vehicle
-		if vehicle and vehicle.Parent then
-			CACHE.vehicleRoot = getRootPart(vehicle)
-			CACHE.vehicleSeat = vehicle:FindFirstChildOfClass("VehicleSeat", true)
-		else
-			CACHE.vehicleRoot = nil
-			CACHE.vehicleSeat = nil
-		end
-	elseif vehicle and vehicle.Parent and not (CACHE.vehicleSeat and CACHE.vehicleSeat.Parent) then
-		CACHE.vehicleSeat = vehicle:FindFirstChildOfClass("VehicleSeat", true)
-	end
-
-	if trailer ~= CACHE.trailer or not (CACHE.trailerRoot and CACHE.trailerRoot.Parent) then
-		CACHE.trailer = trailer
-		if trailer and trailer.Parent then
-			CACHE.trailerRoot = getRootPart(trailer)
-		else
-			CACHE.trailerRoot = nil
-		end
-	end
 end
 
 local function isValidPart(part)
@@ -238,7 +215,7 @@ pcall(function()
 	end
 end)
 
--- ================= ระบบควบคุมรถและฟิสิกส์แบบเบาเครื่อง =================
+-- ================= ระบบค้นหาหัวลากและพ่วงหลังแบบหลายชั้น =================
 local VehiclesFolder = Workspace:FindFirstChild("Vehicles")
 
 local function getMyVehicle()
@@ -254,26 +231,261 @@ local function getMyVehicle()
 	return v
 end
 
-local function isTrailerAttached(vehicle)
-	if not vehicle or not vehicle.Parent then return false end
-	local trailer = TowablesController.GetAttachedTrailer()
-	if trailer and trailer.Parent then
-		return true
+local function resolveModelFromInstance(inst, excludeVehicle)
+	if typeof(inst) ~= "Instance" then return nil end
+	local model = inst:IsA("Model") and inst or inst:FindFirstAncestorOfClass("Model")
+	if model and model.Parent and model:IsDescendantOf(Workspace) and model ~= excludeVehicle and model ~= LocalPlayer.Character then
+		return model
 	end
-	local hitch = CarTrailerUtil.GetHitchPart(vehicle, false)
-	return hitch and hitch:GetAttribute("IsAttached") == true
+	return nil
 end
 
+local function extractTrailerInstance(raw, excludeVehicle)
+	if typeof(raw) == "Instance" then
+		return resolveModelFromInstance(raw, excludeVehicle)
+	elseif type(raw) == "table" then
+		for _, key in ipairs({ "Model", "Trailer", "Instance", "Vehicle", "Root" }) do
+			if typeof(raw[key]) == "Instance" then
+				local m = resolveModelFromInstance(raw[key], excludeVehicle)
+				if m then return m end
+			end
+		end
+	end
+	return nil
+end
+
+local function getTrailerFromHitch(vehicle)
+	if not vehicle or not vehicle.Parent then return nil end
+	local char = LocalPlayer.Character
+
+	local okHitch, hitch = pcall(function()
+		return CarTrailerUtil.GetHitchPart(vehicle, false)
+	end)
+	if not okHitch or not hitch then
+		for _, d in ipairs(vehicle:GetDescendants()) do
+			if d:IsA("BasePart") then
+				local n = d.Name:lower()
+				if n:find("hitch") or n:find("fifthwheel") or n:find("coupler") then
+					hitch = d
+					break
+				end
+			end
+		end
+	end
+
+	if hitch and hitch:IsA("BasePart") then
+		for _, part in ipairs(hitch:GetConnectedParts(true)) do
+			if not part:IsDescendantOf(vehicle) and (not char or not part:IsDescendantOf(char)) then
+				local m = resolveModelFromInstance(part, vehicle)
+				if m then return m end
+			end
+		end
+	end
+
+	for _, d in ipairs(vehicle:GetDescendants()) do
+		if d:IsA("Constraint") then
+			local p0 = d.Attachment0 and d.Attachment0.Parent
+			local p1 = d.Attachment1 and d.Attachment1.Parent
+			for _, p in ipairs({ p0, p1 }) do
+				if p and p:IsA("BasePart") and not p:IsDescendantOf(vehicle) and (not char or not p:IsDescendantOf(char)) then
+					local m = resolveModelFromInstance(p, vehicle)
+					if m then return m end
+				end
+			end
+		elseif d:IsA("JointInstance") then
+			for _, p in ipairs({ d.Part0, d.Part1 }) do
+				if p and p:IsA("BasePart") and not p:IsDescendantOf(vehicle) and (not char or not p:IsDescendantOf(char)) then
+					local m = resolveModelFromInstance(p, vehicle)
+					if m then return m end
+				end
+			end
+		end
+	end
+
+	return nil
+end
+
+local function isOwnedTrailerModel(model, vehicle)
+	if not model or not model:IsA("Model") or model == vehicle or model == LocalPlayer.Character then
+		return false
+	end
+
+	local mName = model.Name
+	local pName = LocalPlayer.Name
+	local pId = LocalPlayer.UserId
+
+	if mName == pName or mName == (pName .. "_Trailer") or mName == (pName .. "_Towable") then
+		return true
+	end
+
+	for _, attrName in ipairs({ "Owner", "OwnerName", "Player", "PlayerName", "Driver" }) do
+		local val = model:GetAttribute(attrName)
+		if val ~= nil and tostring(val) == pName then
+			return true
+		end
+	end
+
+	for _, attrId in ipairs({ "OwnerId", "UserId", "PlayerId" }) do
+		local val = model:GetAttribute(attrId)
+		if val ~= nil and tonumber(val) == pId then
+			return true
+		end
+	end
+
+	local vId = model:GetAttribute("VehicleId") or model:GetAttribute("TowableId") or model:GetAttribute("TrailerId")
+	if (vId == CONFIG.TrailerId or mName == CONFIG.TrailerId) and vehicle and vehicle.Parent then
+		if (model:GetPivot().Position - vehicle:GetPivot().Position).Magnitude <= 65 then
+			return true
+		end
+	end
+
+	return false
+end
+
+local function getMyTrailer(vehicle)
+	vehicle = vehicle or getMyVehicle()
+
+	-- 1. ลองดึงจาก TowablesController ทั้งแบบ . และ :
+	if TowablesController then
+		for _, fnName in ipairs({ "GetAttachedTrailer", "GetSpawnedTrailer", "GetTowable", "GetPlayerTrailer" }) do
+			local fn = TowablesController[fnName]
+			if type(fn) == "function" then
+				local ok1, res1 = pcall(fn)
+				local m1 = ok1 and extractTrailerInstance(res1, vehicle)
+				if m1 then return m1 end
+
+				local ok2, res2 = pcall(fn, TowablesController)
+				local m2 = ok2 and extractTrailerInstance(res2, vehicle)
+				if m2 then return m2 end
+
+				local ok3, res3 = pcall(fn, LocalPlayer)
+				local m3 = ok3 and extractTrailerInstance(res3, vehicle)
+				if m3 then return m3 end
+			end
+		end
+	end
+
+	-- 2. ลองดึงจาก CarTrailerUtil
+	if CarTrailerUtil and vehicle then
+		for _, fnName in ipairs({ "GetAttachedTrailer", "GetTrailer", "GetTowedVehicle" }) do
+			local fn = CarTrailerUtil[fnName]
+			if type(fn) == "function" then
+				local ok, res = pcall(fn, vehicle)
+				local m = ok and extractTrailerInstance(res, vehicle)
+				if m then return m end
+			end
+		end
+	end
+
+	-- 3. ตรวจจากจุดต่อพ่วง (Hitch / Constraints) ที่เชื่อมติดกับหัวลากจริง
+	local hitchTrailer = getTrailerFromHitch(vehicle)
+	if hitchTrailer then
+		return hitchTrailer
+	end
+
+	-- 4. ค้นหาในโฟลเดอร์ Towables / Trailers / Vehicles / Workspace
+	for _, folderName in ipairs({ "Towables", "Trailers", "Vehicles" }) do
+		local folder = Workspace:FindFirstChild(folderName)
+		if folder then
+			local byName = folder:FindFirstChild(LocalPlayer.Name)
+			if byName and byName ~= vehicle and byName:IsA("Model") then
+				return byName
+			end
+			for _, child in ipairs(folder:GetChildren()) do
+				if isOwnedTrailerModel(child, vehicle) then
+					return child
+				end
+			end
+		end
+	end
+
+	for _, child in ipairs(Workspace:GetChildren()) do
+		if isOwnedTrailerModel(child, vehicle) then
+			return child
+		end
+	end
+
+	-- 5. ใช้ค่าที่แคชไว้หากยังอยู่ใน Workspace และอยู่ใกล้หัวลาก
+	if CACHE.trailer and CACHE.trailer.Parent and CACHE.trailer:IsDescendantOf(Workspace) and CACHE.trailer ~= vehicle then
+		if not vehicle or (CACHE.trailer:GetPivot().Position - vehicle:GetPivot().Position).Magnitude <= 65 then
+			return CACHE.trailer
+		end
+	end
+
+	return nil
+end
+
+local function refreshVehicleCache(vehicle, trailer)
+	if vehicle ~= CACHE.vehicle or not (CACHE.vehicleRoot and CACHE.vehicleRoot.Parent) then
+		CACHE.vehicle = vehicle
+		if vehicle and vehicle.Parent then
+			CACHE.vehicleRoot = getRootPart(vehicle)
+			CACHE.vehicleSeat = vehicle:FindFirstChildOfClass("VehicleSeat", true)
+		else
+			CACHE.vehicleRoot = nil
+			CACHE.vehicleSeat = nil
+		end
+	elseif vehicle and vehicle.Parent and not (CACHE.vehicleSeat and CACHE.vehicleSeat.Parent) then
+		CACHE.vehicleSeat = vehicle:FindFirstChildOfClass("VehicleSeat", true)
+	end
+
+	if trailer and trailer.Parent then
+		if trailer ~= CACHE.trailer or not (CACHE.trailerRoot and CACHE.trailerRoot.Parent) then
+			CACHE.trailer = trailer
+			CACHE.trailerRoot = getRootPart(trailer)
+		end
+	elseif CACHE.trailer and not CACHE.trailer.Parent then
+		CACHE.trailer = nil
+		CACHE.trailerRoot = nil
+	end
+end
+
+local function isTrailerAttached(vehicle)
+	if not vehicle or not vehicle.Parent then return false end
+	local trailer = getMyTrailer(vehicle)
+	if trailer and trailer.Parent then
+		local dist = (trailer:GetPivot().Position - vehicle:GetPivot().Position).Magnitude
+		if dist <= 55 then
+			return true
+		end
+	end
+	local ok, hitch = pcall(function()
+		return CarTrailerUtil.GetHitchPart(vehicle, false)
+	end)
+	return ok and hitch and hitch:GetAttribute("IsAttached") == true
+end
+
+local function calibrateTrailerOffset(vehicle, trailer)
+	if not vehicle or not vehicle.Parent or not trailer or not trailer.Parent then
+		return
+	end
+	local vPivot = vehicle:GetPivot()
+	local tPivot = trailer:GetPivot()
+	local dist = (vPivot.Position - tPivot.Position).Magnitude
+	if dist >= 10 and dist <= 48 then
+		RUNTIME.trailerRelativeCF = vPivot:ToObjectSpace(tPivot)
+		RUNTIME.hasCalibratedOffset = true
+	end
+end
+
+-- ================= ระบบควบคุมรถและฟิสิกส์ =================
 local function zeroVelocity(model)
 	if not model or not model.Parent then return end
-	local root = getRootPart(model)
-	if root and root.Parent then
-		root.AssemblyLinearVelocity = Vector3.zero
-		root.AssemblyAngularVelocity = Vector3.zero
+	local seenRoots = {}
+	for _, desc in ipairs(model:GetDescendants()) do
+		if desc:IsA("BasePart") then
+			local asmRoot = desc.AssemblyRootPart or desc
+			if not seenRoots[asmRoot] then
+				seenRoots[asmRoot] = true
+				asmRoot.AssemblyLinearVelocity = Vector3.zero
+				asmRoot.AssemblyAngularVelocity = Vector3.zero
+			end
+		end
 	end
 end
 
 local function setVehicleAnchored(vehicle, trailer, anchored)
+	trailer = trailer or getMyTrailer(vehicle)
 	refreshVehicleCache(vehicle, trailer)
 	if CACHE.vehicleRoot and CACHE.vehicleRoot.Parent then
 		CACHE.vehicleRoot.Anchored = anchored
@@ -285,6 +497,7 @@ end
 
 local function wakeVehiclePhysics(vehicle, trailer)
 	if not vehicle or not vehicle.Parent then return end
+	trailer = trailer or getMyTrailer(vehicle)
 	refreshVehicleCache(vehicle, trailer)
 	setVehicleAnchored(vehicle, trailer, false)
 
@@ -315,7 +528,7 @@ end
 local function dampSlidingIfNeeded()
 	local vehicle = CACHE.vehicle or getMyVehicle()
 	if not vehicle or not vehicle.Parent then return end
-	local trailer = CACHE.trailer or TowablesController.GetAttachedTrailer()
+	local trailer = getMyTrailer(vehicle)
 	refreshVehicleCache(vehicle, trailer)
 
 	local vRoot = CACHE.vehicleRoot
@@ -340,12 +553,12 @@ local function ensurePlayerSeated(vehicle)
 	local hum = char and char:FindFirstChildOfClass("Humanoid")
 	if not hum or hum.Health <= 0 then return false end
 
-	refreshVehicleCache(vehicle, CACHE.trailer)
+	refreshVehicleCache(vehicle, getMyTrailer(vehicle))
 	local seat = CACHE.vehicleSeat
 	if not seat or not seat.Parent then return false end
 
 	if hum.SeatPart ~= seat then
-		setVehicleAnchored(vehicle, TowablesController.GetAttachedTrailer(), false)
+		setVehicleAnchored(vehicle, getMyTrailer(vehicle), false)
 		zeroVelocity(vehicle)
 		pcall(function() seat:Sit(hum) end)
 		task.wait(0.08)
@@ -393,7 +606,7 @@ local function getSlopeAlignedGroundCFrame(targetCF, char, vehicle, trailer, fli
 	local pitch = math.atan2(frontY - backY, 23)
 	pitch = math.clamp(pitch, math.rad(-20), math.rad(20))
 
-	local baseHeight = math.max(centerY, (frontY + backY) * 0.5) + 2.3
+	local baseHeight = math.max(centerY, frontY, backY) + 2.5
 	return CFrame.new(pos.X, baseHeight, pos.Z) * CFrame.Angles(0, yaw, 0) * CFrame.Angles(pitch, 0, 0) * CFrame.new(0, 0, -6)
 end
 
@@ -444,7 +657,14 @@ end
 
 local function pivotTruckAndTrailerAligned(vehicle, trailer, cabCF)
 	if not vehicle or not vehicle.Parent then return end
+	trailer = trailer or getMyTrailer(vehicle)
 	refreshVehicleCache(vehicle, trailer)
+
+	-- บันทึกระยะห่างจริงระหว่างหัวลากกับพ่วงก่อนเคลื่อนย้าย
+	if trailer and trailer.Parent then
+		calibrateTrailerOffset(vehicle, trailer)
+	end
+
 	setVehicleAnchored(vehicle, trailer, false)
 
 	zeroVelocity(vehicle)
@@ -452,22 +672,38 @@ local function pivotTruckAndTrailerAligned(vehicle, trailer, cabCF)
 		zeroVelocity(trailer)
 	end
 
+	local targetTrailerCF = cabCF * RUNTIME.trailerRelativeCF
+
 	vehicle:PivotTo(cabCF)
 	if trailer and trailer.Parent then
-		trailer:PivotTo(cabCF * RUNTIME.trailerRelativeCF)
+		trailer:PivotTo(targetTrailerCF)
 		zeroVelocity(trailer)
 	end
 	zeroVelocity(vehicle)
 	wakeVehiclePhysics(vehicle, trailer)
+
+	-- ตรวจสอบซ้ำหลังย้าย 1 เฟรมเผื่อพ่วงถูกโหลดช้ากว่าหัวลาก
+	task.defer(function()
+		local t = (trailer and trailer.Parent) and trailer or getMyTrailer(vehicle)
+		if t and t.Parent and vehicle and vehicle.Parent then
+			if (t:GetPivot().Position - vehicle:GetPivot().Position).Magnitude > 52 then
+				t:PivotTo(vehicle:GetPivot() * RUNTIME.trailerRelativeCF)
+				zeroVelocity(t)
+			end
+		end
+	end)
 end
 
 local function teleportTruckAndTrailer(targetCFrame, waitForStreamPos, flipYaw)
 	local vehicle = getMyVehicle()
-	local trailer = TowablesController.GetAttachedTrailer()
+	local trailer = getMyTrailer(vehicle)
 	local char = LocalPlayer.Character
 	local destPos = waitForStreamPos or targetCFrame.Position
 
 	refreshVehicleCache(vehicle, trailer)
+	if vehicle and trailer then
+		calibrateTrailerOffset(vehicle, trailer)
+	end
 
 	if vehicle then
 		ensurePlayerSeated(vehicle)
@@ -492,6 +728,7 @@ local function teleportTruckAndTrailer(targetCFrame, waitForStreamPos, flipYaw)
 	streamedPart = streamedPart or getDeliveryLocationPart(destPos, CONFIG.FallbackPadRadius)
 
 	if not isValidPart(streamedPart) and vehicle and vehicle.Parent then
+		trailer = trailer or getMyTrailer(vehicle)
 		local tempCF = CFrame.new(destPos + Vector3.new(0, 12, 0))
 		vehicle:PivotTo(tempCF)
 		if trailer and trailer.Parent then
@@ -511,6 +748,7 @@ local function teleportTruckAndTrailer(targetCFrame, waitForStreamPos, flipYaw)
 	end
 
 	if vehicle and vehicle.Parent then
+		trailer = trailer or getMyTrailer(vehicle)
 		local finalTargetCF = isValidPart(streamedPart) and streamedPart.CFrame or CFrame.new(destPos)
 		local cleanCabCF = getSlopeAlignedGroundCFrame(finalTargetCF, char, vehicle, trailer, flipYaw)
 		pivotTruckAndTrailerAligned(vehicle, trailer, cleanCabCF)
@@ -542,14 +780,17 @@ local function setupTruckAndTrailer()
 		until (vehicle and vehicle:FindFirstChild("Weight")) or os.clock() > timeout
 		task.wait(0.4)
 		CACHE.vehicle = nil
-		refreshVehicleCache(vehicle, TowablesController.GetAttachedTrailer())
+		CACHE.trailer = nil
+		RUNTIME.hasCalibratedOffset = false
+		refreshVehicleCache(vehicle, getMyTrailer(vehicle))
 	end
 
 	if vehicle then
 		ensurePlayerSeated(vehicle)
 	end
 
-	if vehicle and not isTrailerAttached(vehicle) then
+	local trailer = getMyTrailer(vehicle)
+	if vehicle and (not isTrailerAttached(vehicle) or not trailer) then
 		pcall(function()
 			TowablesController.AttemptToSpawnTowable(CONFIG.TrailerId)
 		end)
@@ -557,21 +798,16 @@ local function setupTruckAndTrailer()
 		local timeout = os.clock() + 8
 		repeat
 			task.wait(0.15)
-		until isTrailerAttached(vehicle) or os.clock() > timeout
+			trailer = getMyTrailer(vehicle)
+		until (isTrailerAttached(vehicle) and trailer ~= nil) or os.clock() > timeout
 		task.wait(0.35)
 
-		local trailer = TowablesController.GetAttachedTrailer()
+		trailer = getMyTrailer(vehicle)
 		CACHE.trailer = nil
 		refreshVehicleCache(vehicle, trailer)
-
-		if vehicle and trailer and trailer.Parent then
-			pcall(function()
-				local rel = vehicle:GetPivot():ToObjectSpace(trailer:GetPivot())
-				if rel.Position.Magnitude >= 12 and rel.Position.Magnitude <= 35 then
-					RUNTIME.trailerRelativeCF = CFrame.new(0, rel.Position.Y, rel.Position.Z)
-				end
-			end)
-		end
+		calibrateTrailerOffset(vehicle, trailer)
+	elseif vehicle and trailer then
+		calibrateTrailerOffset(vehicle, trailer)
 	end
 end
 
@@ -630,7 +866,7 @@ local function ensureDeliveryJobStarted()
 	end
 end
 
--- ================= UI คลีน (เฉพาะปุ่มควบคุม ไม่มีลูปอัปเดตข้อความ) =================
+-- ================= UI คลีน =================
 local OldGui = PlayerGui:FindFirstChild("DE_AutoDelivery_UI")
 if OldGui then
 	OldGui:Destroy()
@@ -836,7 +1072,7 @@ addToggle("ออโต้ส่งของ", Env.AutoDelivery, function(val)
 	Env.AutoDelivery = val
 	if not val then
 		local v = getMyVehicle()
-		local t = TowablesController.GetAttachedTrailer()
+		local t = getMyTrailer(v)
 		setVehicleAnchored(v, t, false)
 	end
 end)
@@ -928,11 +1164,16 @@ task.spawn(function()
 
 		local success, err = pcall(function()
 			local vehicle = getMyVehicle()
-			if not vehicle or not isTrailerAttached(vehicle) then
+			local trailer = getMyTrailer(vehicle)
+			if not vehicle or not isTrailerAttached(vehicle) or not trailer then
 				setupTruckAndTrailer()
 				vehicle = getMyVehicle()
+				trailer = getMyTrailer(vehicle)
 			end
-			refreshVehicleCache(vehicle, TowablesController.GetAttachedTrailer())
+			refreshVehicleCache(vehicle, trailer)
+			if vehicle and trailer then
+				calibrateTrailerOffset(vehicle, trailer)
+			end
 
 			if vehicle then
 				ensurePlayerSeated(vehicle)
@@ -994,8 +1235,10 @@ task.spawn(function()
 				local destPos = state.DestinationPosition
 				local dropoffPart = getDeliveryLocationPart(destPos, CONFIG.ExactPadRadius)
 				local curVeh = getMyVehicle()
+				local curTrailer = getMyTrailer(curVeh)
 
-				if not curVeh or flatDistanceXZ(curVeh:GetPivot().Position, destPos) > CONFIG.InZoneRadiusXZ then
+				local trailerFar = curVeh and curTrailer and (curTrailer:GetPivot().Position - curVeh:GetPivot().Position).Magnitude > 50
+				if not curVeh or flatDistanceXZ(curVeh:GetPivot().Position, destPos) > CONFIG.InZoneRadiusXZ or trailerFar then
 					local targetCF = isValidPart(dropoffPart) and dropoffPart.CFrame or CFrame.new(destPos)
 					local streamedDrop = teleportTruckAndTrailer(targetCF, destPos, false)
 					dropoffPart = isValidPart(streamedDrop) and streamedDrop or getDeliveryLocationPart(destPos, CONFIG.FallbackPadRadius)
@@ -1043,11 +1286,13 @@ task.spawn(function()
 					end
 
 					curVeh = getMyVehicle()
+					curTrailer = getMyTrailer(curVeh)
 					if isValidPart(dropoffPart) and curVeh then
 						ensurePlayerSeated(curVeh)
 
 						if not current.IsDropping then
-							if flatDistanceXZ(curVeh:GetPivot().Position, dropoffPart.Position) > CONFIG.InZoneRadiusXZ then
+							local isTrailerSeparated = curTrailer and (curTrailer:GetPivot().Position - curVeh:GetPivot().Position).Magnitude > 50
+							if flatDistanceXZ(curVeh:GetPivot().Position, dropoffPart.Position) > CONFIG.InZoneRadiusXZ or isTrailerSeparated then
 								teleportTruckAndTrailer(dropoffPart.CFrame, curDestPos, flipDropYaw)
 								task.wait(0.2)
 								lastProgressTime = os.clock()
@@ -1073,7 +1318,6 @@ task.spawn(function()
 						end
 					end
 
-					-- ผ่อนจังหวะลูปให้ CPU พักเมื่อหลอดเหลืองกำลังหมุนทำงานอยู่
 					task.wait(current.IsDropping and 0.28 or 0.16)
 				end
 
@@ -1082,8 +1326,10 @@ task.spawn(function()
 				local pickupPos = state.PickupPosition
 				local pickupPart = getDeliveryLocationPart(pickupPos, CONFIG.ExactPadRadius)
 				local curVeh = getMyVehicle()
+				local curTrailer = getMyTrailer(curVeh)
 
-				if not curVeh or flatDistanceXZ(curVeh:GetPivot().Position, pickupPos) > CONFIG.InZoneRadiusXZ then
+				local trailerFar = curVeh and curTrailer and (curTrailer:GetPivot().Position - curVeh:GetPivot().Position).Magnitude > 50
+				if not curVeh or flatDistanceXZ(curVeh:GetPivot().Position, pickupPos) > CONFIG.InZoneRadiusXZ or trailerFar then
 					local targetCF = isValidPart(pickupPart) and pickupPart.CFrame or CFrame.new(pickupPos)
 					local streamedPick = teleportTruckAndTrailer(targetCF, pickupPos, false)
 					pickupPart = isValidPart(streamedPick) and streamedPick or getDeliveryLocationPart(pickupPos, CONFIG.FallbackPadRadius)
@@ -1146,11 +1392,13 @@ task.spawn(function()
 					end
 
 					curVeh = getMyVehicle()
+					curTrailer = getMyTrailer(curVeh)
 					if isValidPart(pickupPart) and curVeh then
 						ensurePlayerSeated(curVeh)
 
 						if not current.IsCollecting then
-							if flatDistanceXZ(curVeh:GetPivot().Position, pickupPart.Position) > CONFIG.InZoneRadiusXZ then
+							local isTrailerSeparated = curTrailer and (curTrailer:GetPivot().Position - curVeh:GetPivot().Position).Magnitude > 50
+							if flatDistanceXZ(curVeh:GetPivot().Position, pickupPart.Position) > CONFIG.InZoneRadiusXZ or isTrailerSeparated then
 								teleportTruckAndTrailer(pickupPart.CFrame, curPickPos, flipPickupYaw)
 								task.wait(0.2)
 								lastIncreaseTime = os.clock()
@@ -1171,12 +1419,11 @@ task.spawn(function()
 					elseif curPickPos and curVeh and not current.IsCollecting then
 						safeRequestStream(curPickPos, 1.4)
 						if flatDistanceXZ(curVeh:GetPivot().Position, curPickPos) > 25 then
-							teleportTruckAndTrailer(CFrame.new(curDestPos or curPickPos), curPickPos, flipPickupYaw)
+							teleportTruckAndTrailer(CFrame.new(curPickPos), curPickPos, flipPickupYaw)
 							task.wait(0.2)
 						end
 					end
 
-					-- ผ่อนจังหวะลูปให้ CPU พักเมื่อหลอดเหลืองกำลังหมุนทำงานอยู่
 					task.wait(current.IsCollecting and 0.28 or 0.16)
 				end
 			end
@@ -1184,7 +1431,7 @@ task.spawn(function()
 
 		if not success then
 			local v = getMyVehicle()
-			local t = TowablesController.GetAttachedTrailer()
+			local t = getMyTrailer(v)
 			setVehicleAnchored(v, t, false)
 			warn("[AutoDelivery Error]:", err)
 		end
