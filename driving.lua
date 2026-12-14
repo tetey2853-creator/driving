@@ -5,9 +5,15 @@ local TweenService = game:GetService("TweenService")
 local UserInputService = game:GetService("UserInputService")
 local VirtualUser = game:GetService("VirtualUser")
 local TeleportService = game:GetService("TeleportService")
+local GuiService = game:GetService("GuiService")
+local CoreGui = game:GetService("CoreGui")
 local Workspace = game:GetService("Workspace")
 
-local LocalPlayer = Players.LocalPlayer
+if not game:IsLoaded() then
+	game.Loaded:Wait()
+end
+
+local LocalPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()
 local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
 local RemotesFolder = ReplicatedStorage:WaitForChild("Remotes")
 
@@ -32,9 +38,8 @@ local VehicleUtil = require(ReplicatedStorage.Modules.Shared.Vehicles.VehicleUti
 local Env = (type(getgenv) == "function" and getgenv()) or _G
 local CurrentSessionId = os.clock()
 Env.AutoDeliverySession = CurrentSessionId
-Env.AutoDelivery = false
+Env.AutoDelivery = true
 
--- ล้าง Connection เก่าทั้งหมดหากมีการรันสคริปต์ซ้ำ
 if type(Env.DE_Connections) == "table" then
 	for _, conn in ipairs(Env.DE_Connections) do
 		pcall(function() conn:Disconnect() end)
@@ -57,19 +62,179 @@ local CONFIG = {
 	TrailerId = "FlatBedSemi",
 	DeliveryMode = HIGH_RISK_MODE,
 	ExactPadRadius = 55,
-	FallbackPadRadius = 165,
-	InZoneRadiusXZ = 20,
-	StallRetryTime = 8.0,
+	FallbackPadRadius = 175,
+	InZoneRadiusXZ = 22,
+	StallRetryTime = 7.0,
+	AutoStartOnLoad = true,
+	AutoClickPlay = true,
 	AutoSpawnSetup = true,
+	AutoReconnect = true,
 	AntiAFK = true,
+	ScriptUrl = "",
+	WorkspaceFileName = "DE_AutoDelivery.lua",
 }
+
+Env.AutoDelivery = CONFIG.AutoStartOnLoad
 
 local RUNTIME = {
 	isDeliveringLatch = false,
-	hasEnforcedHighRisk = false,
 	trailerRelativeCF = CFrame.new(0, 0, 23),
 	hasCalibratedOffset = false,
+	requeueArmed = false,
+	reconnecting = false,
 }
+
+-- ================= ระบบรันสคริปต์ซ้ำเมื่อเซิร์ฟรี / ย้ายเซิร์ฟ =================
+local function getQueueTeleportFn()
+	if type(queue_on_teleport) == "function" then
+		return queue_on_teleport
+	end
+	if type(syn) == "table" and type(syn.queue_on_teleport) == "function" then
+		return syn.queue_on_teleport
+	end
+	if type(fluxus) == "table" and type(fluxus.queue_on_teleport) == "function" then
+		return fluxus.queue_on_teleport
+	end
+	return nil
+end
+
+local function armAutoRequeue()
+	if RUNTIME.requeueArmed then return end
+	local queueFn = getQueueTeleportFn()
+	if not queueFn then return end
+
+	local loaderCode = nil
+	if type(CONFIG.ScriptUrl) == "string" and CONFIG.ScriptUrl ~= "" then
+		loaderCode = string.format('loadstring(game:HttpGet(%q))()', CONFIG.ScriptUrl)
+	elseif type(isfile) == "function" and type(readfile) == "function" and isfile(CONFIG.WorkspaceFileName) then
+		loaderCode = string.format('loadstring(readfile(%q))()', CONFIG.WorkspaceFileName)
+	elseif type(Env.DE_ScriptSource) == "string" and Env.DE_ScriptSource ~= "" then
+		loaderCode = Env.DE_ScriptSource
+	end
+
+	if loaderCode then
+		local ok = pcall(queueFn, loaderCode)
+		if ok then
+			RUNTIME.requeueArmed = true
+		end
+	end
+end
+
+armAutoRequeue()
+
+trackConnection(LocalPlayer.OnTeleport:Connect(function()
+	armAutoRequeue()
+end))
+
+local function triggerServerRejoin()
+	if not CONFIG.AutoReconnect or RUNTIME.reconnecting then return end
+	RUNTIME.reconnecting = true
+	armAutoRequeue()
+	task.spawn(function()
+		while RUNTIME.reconnecting do
+			pcall(function()
+				TeleportService:Teleport(MAIN_PLACE_ID, LocalPlayer)
+			end)
+			task.wait(6)
+		end
+	end)
+end
+
+trackConnection(GuiService.ErrorMessageChanged:Connect(function()
+	local msg = GuiService:GetErrorMessage()
+	if msg and msg ~= "" then
+		triggerServerRejoin()
+	end
+end))
+
+pcall(function()
+	local promptOverlay = CoreGui:WaitForChild("RobloxPromptGui", 5):WaitForChild("promptOverlay", 5)
+	if promptOverlay then
+		trackConnection(promptOverlay.ChildAdded:Connect(function(child)
+			if child.Name == "ErrorPrompt" then
+				task.wait(1.5)
+				triggerServerRejoin()
+			end
+		end))
+	end
+end)
+
+-- ================= ระบบกดหน้า Play ตอนเข้าเกม =================
+local function clickGuiButton(btn)
+	if not btn or not btn.Parent then return end
+	pcall(function()
+		if type(firesignal) == "function" then
+			firesignal(btn.MouseButton1Click)
+			firesignal(btn.Activated)
+		end
+	end)
+	pcall(function()
+		local vim = game:GetService("VirtualInputManager")
+		local pos = btn.AbsolutePosition + (btn.AbsoluteSize * 0.5)
+		vim:SendMouseButtonEvent(pos.X, pos.Y, 0, true, game, 1)
+		task.wait(0.04)
+		vim:SendMouseButtonEvent(pos.X, pos.Y, 0, false, game, 1)
+	end)
+end
+
+local function findStartPlayButton()
+	for _, gui in ipairs(PlayerGui:GetChildren()) do
+		if gui:IsA("ScreenGui") and gui.Enabled and gui.Name ~= "DE_AutoDelivery_UI" then
+			local guiName = gui.Name:lower()
+			local isIntroContainer = guiName:find("intro") or guiName:find("menu") or guiName:find("title") or guiName:find("play") or guiName:find("start") or guiName:find("load")
+			for _, desc in ipairs(gui:GetDescendants()) do
+				if desc:IsA("GuiButton") and desc.Visible and desc.Active then
+					local rawText = ""
+					if desc:IsA("TextButton") then
+						rawText = desc.Text
+					else
+						local lbl = desc:FindFirstChildWhichIsA("TextLabel", true)
+						if lbl then rawText = lbl.Text end
+					end
+					local cleanText = rawText:gsub("%s+", ""):lower()
+					local btnName = desc.Name:lower()
+					if cleanText == "play" or cleanText == "play!" or cleanText == "start" or (isIntroContainer and btnName:find("play")) then
+						return desc
+					end
+				end
+			end
+		end
+	end
+	return nil
+end
+
+local function handleStartPlayScreen()
+	if not CONFIG.AutoClickPlay then return end
+	local deadline = os.clock() + 18
+	local clickedPlay = false
+
+	while os.clock() < deadline do
+		local playBtn = findStartPlayButton()
+		if playBtn then
+			clickGuiButton(playBtn)
+			clickedPlay = true
+			task.wait(0.6)
+		elseif clickedPlay then
+			break
+		elseif LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart") then
+			break
+		end
+		task.wait(0.35)
+	end
+
+	local charDeadline = os.clock() + 15
+	while os.clock() < charDeadline do
+		local char = LocalPlayer.Character
+		if char and char:FindFirstChild("HumanoidRootPart") then
+			break
+		end
+		task.wait(0.25)
+	end
+
+	if clickedPlay then
+		task.wait(1.5)
+	end
+end
 
 -- ================= ระบบ Cache ลดการสร้างขยะในแรม =================
 local CACHE = {
@@ -228,6 +393,9 @@ local function getMyVehicle()
 			v = VehiclesFolder:FindFirstChild(LocalPlayer.Name)
 		end
 	end
+	if v and v.Parent and v:GetPivot().Position.Y < -50 then
+		return nil
+	end
 	return v
 end
 
@@ -345,7 +513,6 @@ end
 local function getMyTrailer(vehicle)
 	vehicle = vehicle or getMyVehicle()
 
-	-- 1. ลองดึงจาก TowablesController ทั้งแบบ . และ :
 	if TowablesController then
 		for _, fnName in ipairs({ "GetAttachedTrailer", "GetSpawnedTrailer", "GetTowable", "GetPlayerTrailer" }) do
 			local fn = TowablesController[fnName]
@@ -365,7 +532,6 @@ local function getMyTrailer(vehicle)
 		end
 	end
 
-	-- 2. ลองดึงจาก CarTrailerUtil
 	if CarTrailerUtil and vehicle then
 		for _, fnName in ipairs({ "GetAttachedTrailer", "GetTrailer", "GetTowedVehicle" }) do
 			local fn = CarTrailerUtil[fnName]
@@ -377,13 +543,11 @@ local function getMyTrailer(vehicle)
 		end
 	end
 
-	-- 3. ตรวจจากจุดต่อพ่วง (Hitch / Constraints) ที่เชื่อมติดกับหัวลากจริง
 	local hitchTrailer = getTrailerFromHitch(vehicle)
 	if hitchTrailer then
 		return hitchTrailer
 	end
 
-	-- 4. ค้นหาในโฟลเดอร์ Towables / Trailers / Vehicles / Workspace
 	for _, folderName in ipairs({ "Towables", "Trailers", "Vehicles" }) do
 		local folder = Workspace:FindFirstChild(folderName)
 		if folder then
@@ -405,7 +569,6 @@ local function getMyTrailer(vehicle)
 		end
 	end
 
-	-- 5. ใช้ค่าที่แคชไว้หากยังอยู่ใน Workspace และอยู่ใกล้หัวลาก
 	if CACHE.trailer and CACHE.trailer.Parent and CACHE.trailer:IsDescendantOf(Workspace) and CACHE.trailer ~= vehicle then
 		if not vehicle or (CACHE.trailer:GetPivot().Position - vehicle:GetPivot().Position).Magnitude <= 65 then
 			return CACHE.trailer
@@ -572,9 +735,22 @@ local function ensurePlayerSeated(vehicle)
 	return hum.SeatPart == seat
 end
 
-local function getSlopeAlignedGroundCFrame(targetCF, char, vehicle, trailer, flipYaw)
+local function getParkingProfile(attemptIndex)
+	local mode = (attemptIndex or 0) % 3
+	if mode == 1 then
+		-- เลื่อนให้ตัวพ่วงหลังอยู่กลางจุดส่ง
+		return false, -17
+	elseif mode == 2 then
+		-- กลับหัวรถ 180 องศาและเอาพ่วงวางกลางจุดส่ง
+		return true, -17
+	end
+	return false, -6
+end
+
+local function getSlopeAlignedGroundCFrame(targetCF, char, vehicle, trailer, attemptIndex)
 	local pos = targetCF.Position
 	local _, yaw, _ = targetCF:ToEulerAnglesYXZ()
+	local flipYaw, forwardOffset = getParkingProfile(attemptIndex)
 	if flipYaw then
 		yaw = yaw + math.pi
 	end
@@ -598,16 +774,16 @@ local function getSlopeAlignedGroundCFrame(targetCF, char, vehicle, trailer, fli
 	local lookVec = flatRot.LookVector
 
 	local frontCheck = pos + (lookVec * 6)
-	local backCheck = pos - (lookVec * 17)
+	local backCheck = pos - (lookVec * 22)
 	local centerY = castGround(pos)
 	local frontY = castGround(frontCheck)
 	local backY = castGround(backCheck)
 
-	local pitch = math.atan2(frontY - backY, 23)
+	local pitch = math.atan2(frontY - backY, 28)
 	pitch = math.clamp(pitch, math.rad(-20), math.rad(20))
 
 	local baseHeight = math.max(centerY, frontY, backY) + 2.5
-	return CFrame.new(pos.X, baseHeight, pos.Z) * CFrame.Angles(0, yaw, 0) * CFrame.Angles(pitch, 0, 0) * CFrame.new(0, 0, -6)
+	return CFrame.new(pos.X, baseHeight, pos.Z) * CFrame.Angles(0, yaw, 0) * CFrame.Angles(pitch, 0, 0) * CFrame.new(0, 0, forwardOffset)
 end
 
 local function getDeliveryLocationPart(targetPos, customRadius)
@@ -655,12 +831,21 @@ local function getDeliveryLocationPart(targetPos, customRadius)
 	return fallbackPart or locations[1]
 end
 
+local function isVehicleOrTrailerNearPad(vehicle, trailer, padPos, radius)
+	if vehicle and vehicle.Parent and flatDistanceXZ(vehicle:GetPivot().Position, padPos) <= radius then
+		return true
+	end
+	if trailer and trailer.Parent and flatDistanceXZ(trailer:GetPivot().Position, padPos) <= radius then
+		return true
+	end
+	return false
+end
+
 local function pivotTruckAndTrailerAligned(vehicle, trailer, cabCF)
 	if not vehicle or not vehicle.Parent then return end
 	trailer = trailer or getMyTrailer(vehicle)
 	refreshVehicleCache(vehicle, trailer)
 
-	-- บันทึกระยะห่างจริงระหว่างหัวลากกับพ่วงก่อนเคลื่อนย้าย
 	if trailer and trailer.Parent then
 		calibrateTrailerOffset(vehicle, trailer)
 	end
@@ -682,7 +867,6 @@ local function pivotTruckAndTrailerAligned(vehicle, trailer, cabCF)
 	zeroVelocity(vehicle)
 	wakeVehiclePhysics(vehicle, trailer)
 
-	-- ตรวจสอบซ้ำหลังย้าย 1 เฟรมเผื่อพ่วงถูกโหลดช้ากว่าหัวลาก
 	task.defer(function()
 		local t = (trailer and trailer.Parent) and trailer or getMyTrailer(vehicle)
 		if t and t.Parent and vehicle and vehicle.Parent then
@@ -694,7 +878,7 @@ local function pivotTruckAndTrailerAligned(vehicle, trailer, cabCF)
 	end)
 end
 
-local function teleportTruckAndTrailer(targetCFrame, waitForStreamPos, flipYaw)
+local function teleportTruckAndTrailer(targetCFrame, waitForStreamPos, attemptIndex)
 	local vehicle = getMyVehicle()
 	local trailer = getMyTrailer(vehicle)
 	local char = LocalPlayer.Character
@@ -711,7 +895,7 @@ local function teleportTruckAndTrailer(targetCFrame, waitForStreamPos, flipYaw)
 
 	local readyPart = getDeliveryLocationPart(destPos, CONFIG.ExactPadRadius)
 	if isValidPart(readyPart) and vehicle then
-		local cleanCabCF = getSlopeAlignedGroundCFrame(readyPart.CFrame, char, vehicle, trailer, flipYaw)
+		local cleanCabCF = getSlopeAlignedGroundCFrame(readyPart.CFrame, char, vehicle, trailer, attemptIndex)
 		pivotTruckAndTrailerAligned(vehicle, trailer, cleanCabCF)
 		return readyPart
 	end
@@ -750,7 +934,7 @@ local function teleportTruckAndTrailer(targetCFrame, waitForStreamPos, flipYaw)
 	if vehicle and vehicle.Parent then
 		trailer = trailer or getMyTrailer(vehicle)
 		local finalTargetCF = isValidPart(streamedPart) and streamedPart.CFrame or CFrame.new(destPos)
-		local cleanCabCF = getSlopeAlignedGroundCFrame(finalTargetCF, char, vehicle, trailer, flipYaw)
+		local cleanCabCF = getSlopeAlignedGroundCFrame(finalTargetCF, char, vehicle, trailer, attemptIndex)
 		pivotTruckAndTrailerAligned(vehicle, trailer, cleanCabCF)
 		return streamedPart
 	elseif char then
@@ -829,19 +1013,10 @@ local function getDeliveryMetrics(state)
 	return tonumber(carried) or 0, tonumber(maxCap) or 8, remAtPickup ~= nil and tonumber(remAtPickup) or nil
 end
 
+-- ไม่สั่งจบงานอัตโนมัติ เพื่อรักษาเลเวลอาชีพสะสม (เช่น เวล 30+) ไม่ให้รีเซ็ต
 local function ensureDeliveryJobStarted()
 	local state = DeliveryJobTask.GetCurrentDeliveryState()
 	local carried = getDeliveryMetrics(state)
-
-	local needInitialHighRisk = (not RUNTIME.hasEnforcedHighRisk and JobsUtil.DoesPlayerHaveJob(LocalPlayer, JobsConstants.JobIds.Delivery) and carried == 0)
-
-	if needInitialHighRisk then
-		pcall(function()
-			JobsController.RequestEndJobSession("jobPad")
-		end)
-		RUNTIME.isDeliveringLatch = false
-		task.wait(0.8)
-	end
 
 	if not JobsUtil.DoesPlayerHaveJob(LocalPlayer, JobsConstants.JobIds.Delivery) then
 		pcall(function()
@@ -852,11 +1027,8 @@ local function ensureDeliveryJobStarted()
 				CONFIG.DeliveryMode
 			)
 		end)
-		RUNTIME.hasEnforcedHighRisk = true
 		RUNTIME.isDeliveringLatch = false
 		task.wait(0.9)
-	else
-		RUNTIME.hasEnforcedHighRisk = true
 	end
 
 	if carried == 0 and DeliveryConstants.RemoteEvents and DeliveryConstants.RemoteEvents.SetDeliveryMode then
@@ -1105,7 +1277,6 @@ addButton("รีเซ็ตอาชีพใหม่", "รีเซ็ต",
 	btn.Text = "รอสักครู่"
 	task.spawn(function()
 		pcall(function() JobsController.RequestEndJobSession("jobPad") end)
-		RUNTIME.hasEnforcedHighRisk = false
 		RUNTIME.isDeliveringLatch = false
 		task.wait(0.8)
 		ensureDeliveryJobStarted()
@@ -1127,6 +1298,7 @@ task.spawn(function()
 	while ScreenGui and ScreenGui.Parent and Env.AutoDeliverySession == CurrentSessionId do
 		if CONFIG.AntiAFK then
 			if game.PlaceId == AFK_PLACE_ID then
+				armAutoRequeue()
 				pcall(function()
 					TeleportService:Teleport(MAIN_PLACE_ID, LocalPlayer)
 				end)
@@ -1156,6 +1328,11 @@ end)
 
 -- ================= ลูปฟาร์มส่งของหลัก =================
 task.spawn(function()
+	handleStartPlayScreen()
+
+	local startAttemptIndex = 0
+	local lastStartInteractTime = 0
+
 	while ScreenGui and ScreenGui.Parent and Env.AutoDeliverySession == CurrentSessionId do
 		if not Env.AutoDelivery then
 			task.wait(0.35)
@@ -1163,6 +1340,12 @@ task.spawn(function()
 		end
 
 		local success, err = pcall(function()
+			local char = LocalPlayer.Character
+			if not char or not char:FindFirstChild("HumanoidRootPart") then
+				task.wait(0.4)
+				return
+			end
+
 			local vehicle = getMyVehicle()
 			local trailer = getMyTrailer(vehicle)
 			if not vehicle or not isTrailerAttached(vehicle) or not trailer then
@@ -1184,7 +1367,7 @@ task.spawn(function()
 			local state = DeliveryJobTask.GetCurrentDeliveryState()
 
 			if not state and JobsUtil.DoesPlayerHaveJob(LocalPlayer, JobsConstants.JobIds.Delivery) then
-				local waitTransition = os.clock() + 1.2
+				local waitTransition = os.clock() + 1.0
 				while Env.AutoDelivery and not state and os.clock() < waitTransition do
 					task.wait(0.15)
 					state = DeliveryJobTask.GetCurrentDeliveryState()
@@ -1195,14 +1378,23 @@ task.spawn(function()
 				RUNTIME.isDeliveringLatch = false
 				local startPart = getDeliveryLocationPart(nil)
 				if isValidPart(startPart) and vehicle then
-					if flatDistanceXZ(vehicle:GetPivot().Position, startPart.Position) > CONFIG.InZoneRadiusXZ then
-						teleportTruckAndTrailer(startPart.CFrame, startPart.Position, false)
-						task.wait(0.2)
+					local needMove = not isVehicleOrTrailerNearPad(vehicle, trailer, startPart.Position, CONFIG.InZoneRadiusXZ)
+					if needMove or (os.clock() - lastStartInteractTime) >= CONFIG.StallRetryTime then
+						if not needMove then
+							startAttemptIndex += 1
+						else
+							startAttemptIndex = 0
+						end
+						teleportTruckAndTrailer(startPart.CFrame, startPart.Position, startAttemptIndex)
+						task.wait(0.22)
+						lastStartInteractTime = os.clock()
 					end
+
 					DeliveryJobTask.InteractWithDeliveryLocation(startPart)
-					local waitStart = os.clock() + 2.5
+					local waitStart = os.clock() + 2.2
 					while Env.AutoDelivery and os.clock() < waitStart do
 						if DeliveryJobTask.GetCurrentDeliveryState() ~= nil then
+							startAttemptIndex = 0
 							break
 						end
 						dampSlidingIfNeeded()
@@ -1214,6 +1406,7 @@ task.spawn(function()
 				return
 			end
 
+			startAttemptIndex = 0
 			local carried, maxCap, remAtPickup = getDeliveryMetrics(state)
 
 			if carried == 0 then
@@ -1236,11 +1429,12 @@ task.spawn(function()
 				local dropoffPart = getDeliveryLocationPart(destPos, CONFIG.ExactPadRadius)
 				local curVeh = getMyVehicle()
 				local curTrailer = getMyTrailer(curVeh)
+				local dropAttemptIndex = 0
 
 				local trailerFar = curVeh and curTrailer and (curTrailer:GetPivot().Position - curVeh:GetPivot().Position).Magnitude > 50
-				if not curVeh or flatDistanceXZ(curVeh:GetPivot().Position, destPos) > CONFIG.InZoneRadiusXZ or trailerFar then
+				if not curVeh or not isVehicleOrTrailerNearPad(curVeh, curTrailer, destPos, CONFIG.InZoneRadiusXZ) or trailerFar then
 					local targetCF = isValidPart(dropoffPart) and dropoffPart.CFrame or CFrame.new(destPos)
-					local streamedDrop = teleportTruckAndTrailer(targetCF, destPos, false)
+					local streamedDrop = teleportTruckAndTrailer(targetCF, destPos, dropAttemptIndex)
 					dropoffPart = isValidPart(streamedDrop) and streamedDrop or getDeliveryLocationPart(destPos, CONFIG.FallbackPadRadius)
 					task.wait(0.2)
 				else
@@ -1254,8 +1448,7 @@ task.spawn(function()
 				local lastDropCarried = carried
 				local lastProgressTime = os.clock()
 				local lastInteractTime = os.clock()
-				local dropTimeout = os.clock() + 32
-				local flipDropYaw = false
+				local dropTimeout = os.clock() + 36
 
 				while Env.AutoDelivery and Env.AutoDeliverySession == CurrentSessionId and os.clock() < dropTimeout do
 					dampSlidingIfNeeded()
@@ -1272,11 +1465,7 @@ task.spawn(function()
 					if curCarried < lastDropCarried then
 						lastDropCarried = curCarried
 						lastProgressTime = os.clock()
-						dropTimeout = os.clock() + 18
-					end
-
-					if current.IsDropping then
-						lastProgressTime = os.clock()
+						dropTimeout = os.clock() + 20
 					end
 
 					local curDestPos = current.DestinationPosition or destPos
@@ -1290,35 +1479,35 @@ task.spawn(function()
 					if isValidPart(dropoffPart) and curVeh then
 						ensurePlayerSeated(curVeh)
 
-						if not current.IsDropping then
-							local isTrailerSeparated = curTrailer and (curTrailer:GetPivot().Position - curVeh:GetPivot().Position).Magnitude > 50
-							if flatDistanceXZ(curVeh:GetPivot().Position, dropoffPart.Position) > CONFIG.InZoneRadiusXZ or isTrailerSeparated then
-								teleportTruckAndTrailer(dropoffPart.CFrame, curDestPos, flipDropYaw)
-								task.wait(0.2)
-								lastProgressTime = os.clock()
-								lastInteractTime = os.clock()
-								DeliveryJobTask.InteractWithDeliveryLocation(dropoffPart)
-							elseif (os.clock() - lastProgressTime) >= CONFIG.StallRetryTime then
-								lastProgressTime = os.clock()
-								flipDropYaw = not flipDropYaw
-								teleportTruckAndTrailer(dropoffPart.CFrame, curDestPos, flipDropYaw)
-								task.wait(0.22)
-								lastInteractTime = os.clock()
-								DeliveryJobTask.InteractWithDeliveryLocation(dropoffPart)
-							elseif (os.clock() - lastInteractTime) >= 1.5 then
-								lastInteractTime = os.clock()
-								DeliveryJobTask.InteractWithDeliveryLocation(dropoffPart)
-							end
+						local isTrailerSeparated = curTrailer and (curTrailer:GetPivot().Position - curVeh:GetPivot().Position).Magnitude > 50
+						local stalledTooLong = (os.clock() - lastProgressTime) >= CONFIG.StallRetryTime
+
+						if not current.IsDropping and (not isVehicleOrTrailerNearPad(curVeh, curTrailer, dropoffPart.Position, CONFIG.InZoneRadiusXZ) or isTrailerSeparated) then
+							teleportTruckAndTrailer(dropoffPart.CFrame, curDestPos, dropAttemptIndex)
+							task.wait(0.2)
+							lastProgressTime = os.clock()
+							lastInteractTime = os.clock()
+							DeliveryJobTask.InteractWithDeliveryLocation(dropoffPart)
+						elseif stalledTooLong then
+							lastProgressTime = os.clock()
+							dropAttemptIndex += 1
+							teleportTruckAndTrailer(dropoffPart.CFrame, curDestPos, dropAttemptIndex)
+							task.wait(0.22)
+							lastInteractTime = os.clock()
+							DeliveryJobTask.InteractWithDeliveryLocation(dropoffPart)
+						elseif not current.IsDropping and (os.clock() - lastInteractTime) >= 1.5 then
+							lastInteractTime = os.clock()
+							DeliveryJobTask.InteractWithDeliveryLocation(dropoffPart)
 						end
-					elseif curDestPos and curVeh and not current.IsDropping then
+					elseif curDestPos and curVeh then
 						safeRequestStream(curDestPos, 1.4)
 						if flatDistanceXZ(curVeh:GetPivot().Position, curDestPos) > 25 then
-							teleportTruckAndTrailer(CFrame.new(curDestPos), curDestPos, flipDropYaw)
+							teleportTruckAndTrailer(CFrame.new(curDestPos), curDestPos, dropAttemptIndex)
 							task.wait(0.2)
 						end
 					end
 
-					task.wait(current.IsDropping and 0.28 or 0.16)
+					task.wait(current.IsDropping and 0.25 or 0.16)
 				end
 
 			-- ================= 2. โหมดไปจุดรับของ =================
@@ -1327,11 +1516,12 @@ task.spawn(function()
 				local pickupPart = getDeliveryLocationPart(pickupPos, CONFIG.ExactPadRadius)
 				local curVeh = getMyVehicle()
 				local curTrailer = getMyTrailer(curVeh)
+				local pickupAttemptIndex = 0
 
 				local trailerFar = curVeh and curTrailer and (curTrailer:GetPivot().Position - curVeh:GetPivot().Position).Magnitude > 50
-				if not curVeh or flatDistanceXZ(curVeh:GetPivot().Position, pickupPos) > CONFIG.InZoneRadiusXZ or trailerFar then
+				if not curVeh or not isVehicleOrTrailerNearPad(curVeh, curTrailer, pickupPos, CONFIG.InZoneRadiusXZ) or trailerFar then
 					local targetCF = isValidPart(pickupPart) and pickupPart.CFrame or CFrame.new(pickupPos)
-					local streamedPick = teleportTruckAndTrailer(targetCF, pickupPos, false)
+					local streamedPick = teleportTruckAndTrailer(targetCF, pickupPos, pickupAttemptIndex)
 					pickupPart = isValidPart(streamedPick) and streamedPick or getDeliveryLocationPart(pickupPos, CONFIG.FallbackPadRadius)
 					task.wait(0.2)
 				else
@@ -1345,9 +1535,8 @@ task.spawn(function()
 				local lastCarried = carried
 				local lastIncreaseTime = os.clock()
 				local lastInteractTime = os.clock()
-				local collectTimeout = os.clock() + 34
+				local collectTimeout = os.clock() + 36
 				local preStreamedDest = false
-				local flipPickupYaw = false
 
 				while Env.AutoDelivery and Env.AutoDeliverySession == CurrentSessionId and os.clock() < collectTimeout do
 					dampSlidingIfNeeded()
@@ -1361,10 +1550,6 @@ task.spawn(function()
 						lastCarried = curCarried
 						lastIncreaseTime = os.clock()
 						collectTimeout = os.clock() + 20
-					end
-
-					if current.IsCollecting then
-						lastIncreaseTime = os.clock()
 					end
 
 					if not preStreamedDest and curCarried >= (curMaxCap - 1) and current.DestinationPosition then
@@ -1396,35 +1581,35 @@ task.spawn(function()
 					if isValidPart(pickupPart) and curVeh then
 						ensurePlayerSeated(curVeh)
 
-						if not current.IsCollecting then
-							local isTrailerSeparated = curTrailer and (curTrailer:GetPivot().Position - curVeh:GetPivot().Position).Magnitude > 50
-							if flatDistanceXZ(curVeh:GetPivot().Position, pickupPart.Position) > CONFIG.InZoneRadiusXZ or isTrailerSeparated then
-								teleportTruckAndTrailer(pickupPart.CFrame, curPickPos, flipPickupYaw)
-								task.wait(0.2)
-								lastIncreaseTime = os.clock()
-								lastInteractTime = os.clock()
-								DeliveryJobTask.InteractWithDeliveryLocation(pickupPart)
-							elseif (os.clock() - lastIncreaseTime) >= CONFIG.StallRetryTime then
-								lastIncreaseTime = os.clock()
-								flipPickupYaw = not flipPickupYaw
-								teleportTruckAndTrailer(pickupPart.CFrame, curPickPos, flipPickupYaw)
-								task.wait(0.22)
-								lastInteractTime = os.clock()
-								DeliveryJobTask.InteractWithDeliveryLocation(pickupPart)
-							elseif (os.clock() - lastInteractTime) >= 1.5 then
-								lastInteractTime = os.clock()
-								DeliveryJobTask.InteractWithDeliveryLocation(pickupPart)
-							end
+						local isTrailerSeparated = curTrailer and (curTrailer:GetPivot().Position - curVeh:GetPivot().Position).Magnitude > 50
+						local stalledTooLong = (os.clock() - lastIncreaseTime) >= CONFIG.StallRetryTime
+
+						if not current.IsCollecting and (not isVehicleOrTrailerNearPad(curVeh, curTrailer, pickupPart.Position, CONFIG.InZoneRadiusXZ) or isTrailerSeparated) then
+							teleportTruckAndTrailer(pickupPart.CFrame, curPickPos, pickupAttemptIndex)
+							task.wait(0.2)
+							lastIncreaseTime = os.clock()
+							lastInteractTime = os.clock()
+							DeliveryJobTask.InteractWithDeliveryLocation(pickupPart)
+						elseif stalledTooLong then
+							lastIncreaseTime = os.clock()
+							pickupAttemptIndex += 1
+							teleportTruckAndTrailer(pickupPart.CFrame, curPickPos, pickupAttemptIndex)
+							task.wait(0.22)
+							lastInteractTime = os.clock()
+							DeliveryJobTask.InteractWithDeliveryLocation(pickupPart)
+						elseif not current.IsCollecting and (os.clock() - lastInteractTime) >= 1.5 then
+							lastInteractTime = os.clock()
+							DeliveryJobTask.InteractWithDeliveryLocation(pickupPart)
 						end
-					elseif curPickPos and curVeh and not current.IsCollecting then
+					elseif curPickPos and curVeh then
 						safeRequestStream(curPickPos, 1.4)
 						if flatDistanceXZ(curVeh:GetPivot().Position, curPickPos) > 25 then
-							teleportTruckAndTrailer(CFrame.new(curPickPos), curPickPos, flipPickupYaw)
+							teleportTruckAndTrailer(CFrame.new(curPickPos), curPickPos, pickupAttemptIndex)
 							task.wait(0.2)
 						end
 					end
 
-					task.wait(current.IsCollecting and 0.28 or 0.16)
+					task.wait(current.IsCollecting and 0.25 or 0.16)
 				end
 			end
 		end)
